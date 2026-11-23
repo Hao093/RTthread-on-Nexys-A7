@@ -1,1 +1,32 @@
-.pio
+# PlatformIO 构建产物
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# 编译中间产物
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.dis
+*.lst
+
+# 编辑器/IDE 本地配置
+.vscode/launch.json          # PlatformIO 自动生成，含本机绝对路径
+.vscode/c_cpp_properties.json # 同上
+.vscode/settings.json        # 含 C_Cpp_Runner 的本机路径（可选）
+
+# 系统文件
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+asset/*.exe
+asset/*.bmp
+asset/*.dat
