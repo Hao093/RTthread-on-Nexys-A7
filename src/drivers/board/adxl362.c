@@ -112,7 +112,15 @@ rt_err_t adxl362_init(void)
 
     /* POWER_CTL (0x2D): measurement mode */
     adxl362_write_reg(ADXL362_REG_POWER_CTL, ADXL362_POWER_CTL_MEASURE);
-    rt_thread_mdelay(20);
+    /*
+     * Busy-wait instead of rt_thread_mdelay(): init is called from the shell
+     * thread, and letting the scheduler run in the middle of SPI setup was
+     * observed to occasionally end up in the default interrupt handler.
+     * 20 ms at 50 MHz is roughly 1e6 loop iterations.
+     */
+    for (volatile int i = 0; i < 1000000; i++)
+    {
+    }
 
     /* verify the write actually landed */
     st = adxl362_read_reg(ADXL362_REG_POWER_CTL);
@@ -122,7 +130,7 @@ rt_err_t adxl362_init(void)
         return -RT_ERROR;
     }
 
-    /* wait for the first sample */
+    /* wait for the first sample (busy-wait, see above) */
     for (tries = 0; tries < 100; tries++)
     {
         st = adxl362_read_reg(ADXL362_REG_STATUS);
@@ -130,7 +138,9 @@ rt_err_t adxl362_init(void)
         {
             return RT_EOK;
         }
-        rt_thread_mdelay(2);
+        for (volatile int i = 0; i < 100000; i++)
+        {
+        }
     }
 
     rt_kprintf("adxl362: DATA_READY never set, STATUS=0x%02X\n",
