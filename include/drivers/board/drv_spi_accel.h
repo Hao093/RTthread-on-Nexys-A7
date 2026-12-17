@@ -66,6 +66,15 @@ extern "C" {
 
 /* Register the accelerometer SPI bus as an RT-Thread device. */int rt_hw_spi_accel_init(void);
 
+/* Enable the controller in master mode, mode 0, SPER=0. */
+void spi_accel_enable(void);
+
+/* Program the clock divider (SPI_CLKDIV_*). */
+void spi_accel_set_clkdiv(rt_uint8_t clkdiv);
+
+/* Set CPOL/CPHA (0,0 = SPI mode 0, required by the ADXL362). */
+void spi_accel_set_mode(rt_uint8_t cpol, rt_uint8_t cpha);
+
 /*
  * Byte-oriented helpers on top of rt_device_write / rt_device_read.
  * Both return the number of bytes transferred, or a negative error code.

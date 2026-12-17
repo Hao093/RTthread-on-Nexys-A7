@@ -1,4 +1,4 @@
-# 实验三：开关模拟数据 + 压缩 + 加密
+# 实验三：传感器数据 + 压缩 + 加密
 
 ## 实验目标
 
@@ -227,18 +227,85 @@ spif <= (tirq | spif) & ~(wr_spsr & dat_i[7]);
 `tirq = ~|tcnt & rfwe`，如果 `SPER[7:6]` 非 0，SPIF 要等 `icnt+1` 个字节才置位，
 轮询 SPIF 会超时。
 
-### 4. 加速度计无响应
+### 4. 加速度计无响应：SPCS 极性写反
 
-`spi_accel_test` 读 ADXL362 的 `PARTID` 得到 `0xFF`，说明 MISO 被上拉、
-芯片未驱动总线。`SPCR=0x50`、`SPSR=0x05`、`ret=4` 都正确，说明 SPI 控制器
-本身工作正常，问题在外部器件（疑似 PMOD JC 供电）。
+`spi_accel_test` 读 ADXL362 的 `PARTID` 得到 `0xFF`，说明 MISO 被上拉、芯片未驱动总线。
+`SPCR=0x50`、`SPSR=0x05`、`ret=4` 都正确，说明 SPI 控制器本身工作正常。
 
-### 5. `%%` 导致输出截断
+一开始怀疑是 PMOD 供电问题，但查阅 RVfpga Lab10 的官方文档后发现两个真正的错误：
+
+**错误一：SPCS 的极性写反了。** Lab10 的汇编是
+
+```asm
+spiCSUp:   li a0, 0x00    # 释放 CS
+spiCSDown: li a0, 0xFF    # 选中 CS
+```
+
+即 **`0xFF` 才表示选中**。原来的代码写成 `assert ? 0x00 : 0x01`，整个传输过程中
+CS 一直是高电平（未选中），芯片当然不会响应。
+
+**错误二：ADXL362 的命令格式写错了。** Lab10 明确说明协议是
+
+```
+<CS down> <0x0B 读 / 0x0A 写> <寄存器地址> <数据> <CS up>
+```
+
+命令字节是独立的 `0x0B`/`0x0A`，后面再跟完整的地址字节，而不是把地址本身当命令。
+
+修正这两处后，`ADXL362 PARTID = 0xF2` 立即通过。
+
+### 5. 数据寄存器地址与 STATUS 混淆
+
+修正 CS 和命令后仍读不到正确的加速度值（`y = 16589`、`z = 0`）。用
+`adxl362_dump` 扫描 `0x00~0x2F` 全部寄存器才发现真正的布局：
+
+| 地址 | 寄存器 |
+|---|---|
+| `0x08`~`0x0D` | 不是数据区 |
+| **`0x0E`/`0x0F`** | **XDATA_L / XDATA_H** |
+| `0x10`/`0x11` | YDATA_L / YDATA_H |
+| `0x12`/`0x13` | ZDATA_L / ZDATA_H |
+| `0x0B` | STATUS |
+
+最初把 XDATA 写成 `0x08`，用 burst 连续读 6 字节时起点错了，整块数据都是错的。
+改到 `0x0E` 起后，静止时读到 `x≈-80, y≈-40, z≈-805`（mg），合加速度约 0.81 g，合理。
+
+### 6. 软复位会让芯片失联
+
+`adxl362_init` 里原本写 `SOFT_RESET (0x1F) = 0x52`，执行后 `PARTID` 读回 `0x00`，
+芯片进入不可通信状态，只能靠重新烧录比特流（或断电）恢复。
+
+最终去掉了软复位：上电默认值已经可用，驱动只需要写 `FILTER_CTL` 和 `POWER_CTL`。
+写入后用读回校验确认生效，再等 `STATUS.DATA_READY`。
+
+### 7. 关中断时用 tick 做超时会死循环
+
+`spi_accel_xfer` 全程关中断，而 `spi_accel_xfer_byte` 的超时判断用的是
+`rt_tick_get()`。tick 由定时器中断递增，**关中断期间它根本不走**，所以超时永远
+不触发，SPI 一旦异常就会死等，调度器被饿死，最终触发
+`rt_timer_detach` 的断言（线程栈/定时器状态被破坏）。
+
+改成纯循环计数：
+
+```c
+rt_uint32_t spin = 0;
+while ((spsr_read() & SPI_SPSR_SPIF) == 0)
+{
+    if (++spin > SPI_ACCEL_SPIN_LIMIT)   /* 200000 次，约几 ms */
+    {
+        return -RT_ETIMEOUT;
+    }
+}
+```
+
+这样无论中断是否关闭，循环都一定会退出。
+
+### 8. `%%` 导致输出截断
 
 `rt_kprintf("... (%d%%)\n", ...)` 在 RT-Thread 的 klibc 格式化器上会截断，
 `%` 之后的内容（包括 `\n`）全部丢失。改用英文单词 `percent` 规避。
 
-### 6. 补零字节被误当 RLE 数据
+### 9. 补零字节被误当 RLE 数据
 
 最初用 `cipher_len`（含补零）调用 `rle_decode`，`00 00` 被解析成非法 run，
 导致 `round trip: FAILED`。修复为只用 `packed_len`。
@@ -253,15 +320,147 @@ spif <= (tirq | spif) & ~(wr_spsr & dat_i[7]);
 
 对 1 Hz 的演示频率，CPU 占用可以忽略。
 
+## 加速度计接入
+
+### 硬件通路
+
+板载 ADXL362 挂在第二个 `simple_spi` 控制器上，寄存器基址 `0x80001100`。
+FPGA 侧已经完成连接，缺的只是软件驱动。
+
+| 项目 | 状态 |
+|---|---|
+| SPI 总线驱动（`drv_spi_accel.c`） | ✅ 可用 |
+| ADXL362 初始化（`adxl362_init`） | ✅ 可用 |
+| 读三轴数据（`adxl362_read`） | ✅ 可用 |
+| msh 命令 | `spi_accel_test`、`spi_accel_diag`、`adxl362_test`、`adxl362_status`、`adxl362_dump`、`adxl362_wtest` |
+
+### 驱动分层
+
+```
+应用层   adxl362_test / adxl362_read
+   ↓
+设备层   adxl362.c   寄存器协议：0x0B 读 / 0x0A 写 + 地址 + 数据
+   ↓
+总线层   drv_spi_accel.c   SPCR/SPSR/SPDR/SPER/SPCS 寄存器操作
+   ↓
+硬件     simple_spi @ 0x80001100  →  PMOD 引脚  →  ADXL362
+```
+
+两层分开的好处是：总线层只关心「怎么把一个字节发出去」，设备层只关心
+「发什么字节」。换传感器只需要改设备层。
+
+### 初始化流程
+
+```c
+spi_accel_set_clkdiv(SPI_CLKDIV_32);   /* 1.56 MHz，ADXL362 支持 1~5 MHz */
+spi_accel_enable();                     /* SPE + MSTR，mode 0 */
+spi_accel_set_mode(0, 0);
+
+读 PARTID，确认 == 0xF2
+写 FILTER_CTL (0x2C) = 0x05            /* ODR 400 Hz, ±2 g */
+写 POWER_CTL  (0x2D) = 0x02            /* 测量模式 */
+读回 POWER_CTL 校验
+等 STATUS.DATA_READY
+```
+
+**不做软复位**：写 `SOFT_RESET (0x1F) = 0x52` 后芯片会失联（`PARTID` 读回 `0x00`），
+只能靠重新烧录比特流恢复。上电默认值已经够用。
+
+### 并发保护
+
+最初用 `rt_hw_interrupt_disable()` 包住整次传输，结果在 shell 线程里触发
+`rt_timer_detach` 断言。原因是 RT-Thread 5.x 里
+
+```c
+#define rt_hw_interrupt_disable rt_cpus_lock
+#define rt_hw_interrupt_enable  rt_cpus_unlock
+```
+
+`rt_cpus_lock` 会顺带操作临界区计数并可能触发调度，和定时器线程互相干扰。
+
+改成 `rt_spin_lock(&spi_accel.lock)`：只关本地中断，不碰调度器状态。
+一次字节传输在 1.56 MHz 下约 5 μs，自旋锁足够。
+
+### 超时处理
+
+`spi_accel_xfer_byte` 原本用 `rt_tick_get()` 做超时，但传输全程关中断，
+**tick 由定时器中断递增，关中断期间根本不走**，超时永远不触发。
+
+改成纯循环计数：
+
+```c
+rt_uint32_t spin = 0;
+while ((spsr_read() & SPI_SPSR_SPIF) == 0)
+{
+    if (++spin > SPI_ACCEL_SPIN_LIMIT)   /* 200000 次，约几 ms */
+    {
+        return -RT_ETIMEOUT;
+    }
+}
+```
+
+### 实测数据（板子静止）
+
+```
+adxl362: PARTID=0xF2
+adxl362: STATUS=0x41 POWER_CTL=0x02
+adxl362: reading 10 samples at 100 ms
+  x=   -81 y=   -45 z=  -805
+  x=   -77 y=   -29 z=  -795
+  x=   -84 y=   -37 z=  -796
+  ...
+adxl362: done
+```
+
+| 指标 | 值 | 判断 |
+|---|---|---|
+| 量程 | 全部在 ±2000 mg 内 | ✅ |
+| 相邻样本差异 | < 30 mg | ✅ 噪声正常 |
+| 合加速度 | ≈ 0.81 g | 板子约 36° 倾斜 |
+| Z 符号 | 负 | 板子正面朝下 |
+
+### 寄存器扫描命令
+
+`adxl362_dump` 会打印 `0x00~0x2F` 全部寄存器，用来确定真实布局：
+
+```
+  0x00: AD 1D F2 03 FC 00 00 00
+  0x08: FC F8 CC 40 00 00 C0 FF
+  0x10: 8F FF E1 FC 71 00 00 00
+  0x28: 00 80 00 00 05 02 00 00
+```
+
+`0x0E~0x13` 才是 X/Y/Z 数据，`0x2C` 是 FILTER_CTL，`0x2D` 是 POWER_CTL。
+
+### 调试时的一个现象
+
+在调试器里第一次执行 `adxl362_test` 会停在 `rt_timer_detach`，继续运行后
+一切正常，之后也不再触发。
+
+原因是 `main()` 返回后 `main_thread_entry` 结束，线程退出流程会调用
+`rt_timer_detach`。这是 RT-Thread 的正常设计，只发生一次。
+
+调试器显示的调用栈（`_thread_timeout → _thread_exit`）是**错误的**：
+SweRV EH1 的 `progbufsize=0`，且 `rt_hw_backtrace_frame_unwind` 没有实现，
+栈回溯不可信。
+
+### 待办
+
+1. 零偏校准（静止时记录均值作为偏移）
+2. 把 `enc_demo` 的数据源从拨码开关换成加速度计采样
+3. 加速度数据随机性强，直接 RLE 压缩率低，需要先做差分编码
+
 ## 后续可扩展
 
 1. **CBC 模式**：加 IV，避免相同明文产生相同密文
 2. **UART 帧格式**：加魔数 / 长度 / CRC，方便 PC 端解析
 3. **PC 端解密脚本**：Python 实现同样的 AES + RLE，验证端到端
-4. **恢复加速度计**：硬件修复后，把数据源从开关换成 ADXL362
+4. **切换数据源**：把 `enc_demo` 的输入从拨码开关换成 ADXL362 采样
 
 ## 主要代码
 
 - [`lib/crypto/aes128.c`](../lib/crypto/aes128.c)
 - [`lib/compress/rle.c`](../lib/compress/rle.c)
 - [`src/applications/enc_demo.c`](../src/applications/enc_demo.c)
+- [`src/drivers/board/adxl362.c`](../src/drivers/board/adxl362.c)
+- [`src/drivers/board/drv_spi_accel.c`](../src/drivers/board/drv_spi_accel.c)
